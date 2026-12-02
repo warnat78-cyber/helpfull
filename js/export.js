@@ -55,6 +55,52 @@ export function downloadJsonExport(payload) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
+/**
+ * Generates standard GPX 1.1 track + waypoints XML compatible with Strava/Google Earth/Garmin.
+ */
+export function buildGpxString(payload) {
+  const name = escapeHtml(`heroox NSR GeoAI (${payload.dayKey || 'track'})`);
+  const waypoints = (payload.pinnedLocations || [])
+    .filter((p) => Number.isFinite(p.lat) && Number.isFinite(p.lng))
+    .map(
+      (p) =>
+        `  <wpt lat="${Number(p.lat).toFixed(6)}" lon="${Number(p.lng).toFixed(6)}"><name>${escapeHtml(p.placeQuery || p.displayName)}</name></wpt>`
+    )
+    .join('\n');
+
+  const trackPoints = (payload.routePoints || [])
+    .filter((pt) => Number.isFinite(pt.lat) && Number.isFinite(pt.lng))
+    .map((pt) => {
+      const iso = pt.timestamp ? new Date(pt.timestamp).toISOString() : new Date().toISOString();
+      return `      <trkpt lat="${Number(pt.lat).toFixed(6)}" lon="${Number(pt.lng).toFixed(6)}"><time>${iso}</time></trkpt>`;
+    })
+    .join('\n');
+
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<gpx version="1.1" creator="heroox NSR GeoAI 24x7" xmlns="http://www.topografix.com/GPX/1/1">
+  <metadata><name>${name}</name><time>${escapeHtml(payload.exportedAt || new Date().toISOString())}</time></metadata>
+${waypoints ? `${waypoints}\n` : ''}  <trk>
+    <name>${name}</name>
+    <trkseg>
+${trackPoints}
+    </trkseg>
+  </trk>
+</gpx>`;
+}
+
+export function downloadGpxExport(payload) {
+  const gpx = buildGpxString(payload);
+  const blob = new Blob([gpx], { type: 'application/gpx+xml' });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = `heroox-nsr-geoai-${payload.dayKey || 'route'}.gpx`;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
 export function downloadHtmlReport(payload, reportMarkup) {
   const fullDoc = `<!DOCTYPE html>
 <html lang="en">

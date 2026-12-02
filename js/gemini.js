@@ -235,10 +235,11 @@ export async function runLocalAgentFallback(userText, toolHandlers) {
     const radiusMatch = q.match(/(\d{2,4})\s*m\b/i);
     const radiusMeters = radiusMatch ? Number(radiusMatch[1]) : 250;
     const placeQuery = q
-      .replace(/set\s+(a\s+)?(geofence|location)\s+alarm(\s+(for|at))?/i, '')
+      .replace(/set\s+(a\s+)?(geofence|location)\s+alarm(\s+(for|at|around))?/i, '')
       .replace(/alert me when i (reach|arrive at)|alert me at|ring when (near|at)/i, '')
       .replace(/(\d{2,4})\s*m(eters?)?\b/i, '')
-      .trim() || 'India Gate New Delhi';
+      .replace(/\b(the|nearest|closest)\b/gi, '')
+      .trim() || 'Current Destination';
     const result = await toolHandlers.setLocationAlarm({ placeQuery, radiusMeters });
     toolTraces.push({ name: 'setLocationAlarm', args: { placeQuery, radiusMeters }, result });
     return {
@@ -252,13 +253,14 @@ export async function runLocalAgentFallback(userText, toolHandlers) {
   if (
     lower.includes('start tracking') ||
     lower.includes('stop tracking') ||
+    lower.includes('pause tracking') ||
     lower.includes('run summary') ||
     lower.includes('trigger an immediate') ||
     lower.includes('generate summary now')
   ) {
     let action = 'summarize_now';
     if (lower.includes('start tracking')) action = 'start';
-    else if (lower.includes('stop tracking')) action = 'stop';
+    else if (lower.includes('stop tracking') || lower.includes('pause tracking')) action = 'stop';
     const result = await toolHandlers.controlTracker({ action });
     toolTraces.push({ name: 'controlTracker', args: { action }, result });
     return {
@@ -268,13 +270,17 @@ export async function runLocalAgentFallback(userText, toolHandlers) {
     };
   }
 
-  // 4) Search & Pin Location
-  if (lower.startsWith('pin ') || lower.includes('find and pin') || lower.includes('locate ') || lower.includes('search ')) {
+  // 4) Search & Pin Location (guard against "where am i")
+  if (
+    (lower.startsWith('pin ') || lower.includes('find and pin') || lower.includes('locate ') || lower.includes('search ')) &&
+    !lower.includes('where am i')
+  ) {
     const placeQuery = q
       .replace(/^(please\s+)?(find\s+and\s+pin|pin|find|locate|search(\s+for)?)\s+/i, '')
       .replace(/\s+on(\s+the)?\s+map$/i, '')
+      .replace(/\bthe\s+/gi, '')
       .trim();
-    const result = await toolHandlers.searchAndPinLocation({ placeQuery: placeQuery || 'India Gate New Delhi' });
+    const result = await toolHandlers.searchAndPinLocation({ placeQuery: placeQuery || 'City Center' });
     toolTraces.push({ name: 'searchAndPinLocation', args: { placeQuery }, result });
     return {
       text: result.message || `Searched for ${placeQuery}.`,

@@ -38,9 +38,330 @@
 </head>
 <body class="bg-[#0B0D10] text-slate-100 antialiased selection:bg-[#FC4C02]/30 selection:text-white">
   <div id="app-shell" class="app-shell">
-    <!-- Full-bleed Map Canvas (with graceful SVG radar fallback if offline without map tiles) -->
+    <!-- Left Sidebar on Laptop (>=960px) / Floating HUD + Bottom Sheet Overlay on Mobile -->
+    <aside class="workspace-pane" aria-label="heroox Command Sidebar">
+      <!-- Top "Where Am I?" Pill + Quick Controls -->
+      <header class="top-hud">
+        <div class="where-pill glass-surface" aria-live="polite">
+          <div class="where-pill-top">
+            <div class="flex items-center gap-1.5 min-w-0">
+              <span class="brand-chip" title="heroox">heroox</span>
+              <span class="app-subtitle">NSR GeoAI 24x7</span>
+              <span id="gps-status-badge" class="status-badge status-idle">
+                <span class="status-dot" aria-hidden="true"></span>
+                <span id="gps-status-text">Locating...</span>
+              </span>
+            </div>
+
+            <div class="top-hud-actions">
+              <button type="button" id="countdown-ring-btn" class="ring-button" aria-label="AI summary countdown timer" title="Open AI Timeline">
+                <svg class="ring-svg" viewBox="0 0 44 44" aria-hidden="true">
+                  <circle class="ring-track" cx="22" cy="22" r="18"></circle>
+                  <circle id="summary-ring-progress" class="ring-progress" cx="22" cy="22" r="18"></circle>
+                </svg>
+                <span id="summary-ring-label" class="ring-label">30:00</span>
+              </button>
+
+              <button type="button" id="open-settings-btn" class="icon-button" aria-label="Open Settings" title="Settings &amp; Gemini API Key">
+                <svg viewBox="0 0 24 24" class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                  <path stroke-linecap="round" stroke-linejoin="round" d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z" />
+                  <circle cx="12" cy="12" r="3" />
+                </svg>
+              </button>
+            </div>
+          </div>
+
+          <div class="where-pill-body">
+            <div class="min-w-0 flex-1">
+              <div class="flex items-center gap-1.5 flex-wrap">
+                <span class="text-[10px] font-bold uppercase tracking-widest text-[#FC4C02]">Where Am I?</span>
+                <span id="geocode-age-text" class="text-[10px] text-slate-400">Checking GPS</span>
+                <span class="text-slate-600 text-[10px]" aria-hidden="true">&middot;</span>
+                <span id="net-status-badge" class="text-[10px] font-semibold text-emerald-400">Online</span>
+                <span class="text-slate-600 text-[10px]" aria-hidden="true">&middot;</span>
+                <span id="wakelock-badge" class="text-[10px] text-slate-400" title="Screen Wake Lock status">Wake: Off</span>
+              </div>
+              <p id="where-am-i-area" class="where-area">Detecting your current location...</p>
+              <p id="where-am-i-coords" class="where-coords">Waiting for coordinates...</p>
+            </div>
+            <button type="button" id="locate-me-btn" class="locate-pill-btn shrink-0" title="Detect my live GPS location right now">
+              Locate Me
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <!-- Tabbed Workspace Sheet (Bottom Sheet on Mobile, Docked Panel on Laptop) -->
+      <section id="bottom-sheet" class="bottom-sheet glass-surface sheet-mid" aria-label="Telemetry &amp; AI Controls">
+        <div class="sheet-handle-row">
+          <button type="button" id="sheet-toggle-btn" class="sheet-handle-btn" aria-label="Toggle bottom sheet height" aria-expanded="false">
+            <span class="sheet-grip" aria-hidden="true"></span>
+          </button>
+        </div>
+
+        <!-- Accessible Single-Row Tablist -->
+        <div class="tablist" role="tablist" aria-label="NSR GeoAI Sections">
+          <button type="button" role="tab" id="tab-btn-map" data-tab="map" aria-selected="true" tabindex="0">Map</button>
+          <button type="button" role="tab" id="tab-btn-timeline" data-tab="timeline" aria-selected="false" tabindex="-1">AI Timeline</button>
+          <button type="button" role="tab" id="tab-btn-alarms" data-tab="alarms" aria-selected="false" tabindex="-1">Alarms</button>
+          <button type="button" role="tab" id="tab-btn-agent" data-tab="agent" aria-selected="false" tabindex="-1">AI Agent</button>
+        </div>
+
+        <div class="sheet-scroll-area">
+          <!-- TAB 1: LIVE TRACKING & STOPS -->
+          <div role="tabpanel" id="panel-map" aria-labelledby="tab-btn-map" tabindex="0">
+            <div class="panel-inner space-y-3">
+              <!-- Clear Telemetry Strip -->
+              <div class="metrics-grid">
+                <div class="metric-card">
+                  <span class="metric-label">Elapsed</span>
+                  <strong id="stat-elapsed" class="metric-value font-mono">00:00:00</strong>
+                </div>
+                <div class="metric-card">
+                  <span class="metric-label">Distance</span>
+                  <strong id="stat-distance" class="metric-value font-mono">0.00 km</strong>
+                </div>
+                <div class="metric-card">
+                  <span class="metric-label">Speed</span>
+                  <strong id="stat-speed" class="metric-value font-mono">0.0 km/h</strong>
+                </div>
+                <div class="metric-card">
+                  <span class="metric-label">Stops (&gt;5m)</span>
+                  <strong id="stat-stops" class="metric-value font-mono">0</strong>
+                </div>
+              </div>
+
+              <!-- Primary Tracking Buttons -->
+              <div class="flex flex-wrap gap-2">
+                <button type="button" id="toggle-tracking-btn" class="btn-strava flex-1 min-w-[140px]">
+                  <span id="toggle-tracking-label">Start 24h Tracking</span>
+                </button>
+                <button type="button" id="center-map-btn" class="btn-secondary" title="Snap map view to your current location">
+                  My Spot
+                </button>
+                <button type="button" id="follow-toggle-btn" class="btn-secondary text-xs" aria-pressed="true" title="Auto-center map while moving">
+                  Follow: On
+                </button>
+              </div>
+
+              <!-- Helpful GPS Hint Banner (shown only if GPS permission is denied/unavailable) -->
+              <div id="location-help-box" class="location-help-box" hidden>
+                <span id="location-help-text">Browser GPS permission blocked or unavailable. Click <strong>Locate Me</strong> after allowing location access for street-level GPS.</span>
+              </div>
+
+              <!-- Quick Field Note Form -->
+              <form id="quick-note-form" class="flex gap-2 items-center">
+                <label for="quick-note-input" class="sr-only">Add field note for AI timeline</label>
+                <input
+                  id="quick-note-input"
+                  type="text"
+                  maxlength="240"
+                  placeholder="Add note at current place (feeds AI summary)..."
+                  class="input-dark flex-1"
+                >
+                <button type="submit" id="save-note-btn" class="btn-secondary shrink-0">Save Note</button>
+              </form>
+
+              <!-- Pinned Places Manager -->
+              <div class="section-box">
+                <div class="flex items-center justify-between mb-2">
+                  <h2 class="text-xs font-bold uppercase tracking-wider text-sky-300">Pinned Places</h2>
+                  <span id="pins-count-badge" class="text-[11px] font-mono text-slate-400">0 pins</span>
+                </div>
+                <ul id="pinned-places-list" class="space-y-2 text-xs text-slate-300">
+                  <li class="empty-hint">Use the map search bar or AI Agent to pin a place and track distance.</li>
+                </ul>
+              </div>
+
+              <!-- Stops & Visited Places Stream -->
+              <div class="section-box">
+                <div class="flex items-center justify-between mb-2">
+                  <h2 class="text-xs font-bold uppercase tracking-wider text-slate-300">Stops &amp; Visited Places</h2>
+                  <span id="points-count-badge" class="text-[11px] font-mono text-slate-400">0 pts</span>
+                </div>
+                <ul id="recent-stops-list" class="space-y-2 text-xs text-slate-300">
+                  <li class="empty-hint">Start tracking to record your live route, detected places, and &gt;5 min stops.</li>
+                </ul>
+              </div>
+
+              <!-- Field Notes Stream -->
+              <div class="section-box">
+                <div class="flex items-center justify-between mb-2">
+                  <h2 class="text-xs font-bold uppercase tracking-wider text-emerald-300">Field Notes</h2>
+                  <span id="notes-count-badge" class="text-[11px] font-mono text-slate-400">0 notes</span>
+                </div>
+                <ul id="field-notes-list" class="space-y-2 text-xs text-slate-300">
+                  <li class="empty-hint">No field notes saved yet.</li>
+                </ul>
+              </div>
+
+              <!-- Indoor Testing Strip (Clearly separated from primary GPS controls) -->
+              <div class="flex items-center justify-between gap-2 px-1 pt-1 border-t border-white/10 text-[11px] text-slate-400">
+                <span>Testing indoors without moving?</span>
+                <button type="button" id="demo-route-btn" class="text-[#FC4C02] font-bold hover:underline">
+                  Sim Walk (Near Me)
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <!-- TAB 2: AI TIMELINE (30-MIN GEMINI SUMMARIES + EXPORT) -->
+          <div role="tabpanel" id="panel-timeline" aria-labelledby="tab-btn-timeline" hidden>
+            <div class="panel-inner space-y-3">
+              <div class="summary-cta-card">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h2 class="text-sm font-bold text-white">30-Min AI Timeline</h2>
+                    <p id="next-summary-hint" class="text-xs text-slate-400">Keywords + 2-line activity summary</p>
+                  </div>
+                  <button type="button" id="generate-summary-btn" class="btn-strava text-xs">
+                    Generate AI Summary Now
+                  </button>
+                </div>
+              </div>
+
+              <div class="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                <button type="button" id="export-json-btn" class="btn-secondary text-xs">Export JSON</button>
+                <button type="button" id="export-gpx-btn" class="btn-secondary text-xs">Export GPX</button>
+                <button type="button" id="export-report-btn" class="btn-secondary text-xs">HTML / PDF</button>
+                <button type="button" id="sync-webhook-btn" class="btn-secondary text-xs">Sync Sheet</button>
+              </div>
+
+              <div id="timeline-cards" class="space-y-2.5">
+                <div class="empty-hint">
+                  No 30-minute AI summaries yet. Click &ldquo;Generate AI Summary Now&rdquo; after logging movement or notes.
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- TAB 3: ALARMS (TIME + GEOFENCE ALARMS) -->
+          <div role="tabpanel" id="panel-alarms" aria-labelledby="tab-btn-alarms" hidden>
+            <div class="panel-inner space-y-3">
+              <div class="grid grid-cols-1 gap-2.5">
+                <form id="time-alarm-form" class="section-box space-y-2">
+                  <h2 class="text-xs font-bold uppercase tracking-wider text-[#FC4C02]">Time Alarm</h2>
+                  <div class="flex gap-2">
+                    <label for="time-alarm-time" class="sr-only">Alarm time (24h)</label>
+                    <input id="time-alarm-time" type="time" required class="input-dark w-28">
+                    <label for="time-alarm-label" class="sr-only">Alarm label</label>
+                    <input id="time-alarm-label" type="text" placeholder="Label (e.g., Hydrate)" maxlength="80" class="input-dark flex-1">
+                  </div>
+                  <button type="submit" class="btn-secondary w-full text-xs">Set Time Alarm</button>
+                </form>
+
+                <form id="geo-alarm-form" class="section-box space-y-2">
+                  <h2 class="text-xs font-bold uppercase tracking-wider text-sky-400">Location Geofence Alarm</h2>
+                  <div class="flex gap-2">
+                    <label for="geo-alarm-place" class="sr-only">Target place query</label>
+                    <input id="geo-alarm-place" type="text" required placeholder="Place name (e.g., Railway Station)" maxlength="120" class="input-dark flex-1">
+                    <label for="geo-alarm-radius" class="sr-only">Radius in meters</label>
+                    <input id="geo-alarm-radius" type="number" min="50" max="5000" step="50" value="250" class="input-dark w-20" title="Radius (meters)">
+                  </div>
+                  <button type="submit" id="add-geo-alarm-btn" class="btn-secondary w-full text-xs">Set Location Alarm</button>
+                </form>
+              </div>
+
+              <div class="section-box">
+                <div class="flex items-center justify-between mb-2">
+                  <h2 class="text-xs font-bold uppercase tracking-wider text-slate-300">Active &amp; Past Alarms</h2>
+                  <button type="button" id="test-chime-btn" class="text-[11px] font-semibold text-[#FC4C02] hover:underline">Test Ring</button>
+                </div>
+                <ul id="alarms-list" class="space-y-2 text-xs">
+                  <li class="empty-hint">No alarms set yet. Ask the AI Agent or create a Time / Geofence alarm above.</li>
+                </ul>
+              </div>
+            </div>
+          </div>
+
+          <!-- TAB 4: AI AGENT (GEMINI FUNCTION CALLING + VOICE) -->
+          <div role="tabpanel" id="panel-agent" aria-labelledby="tab-btn-agent" hidden>
+            <div class="panel-inner space-y-3">
+              <div class="flex items-center justify-between gap-2">
+                <div class="flex flex-wrap gap-1.5" aria-label="Quick Agent Commands">
+                  <button type="button" class="chip-btn" data-prompt="Where was I today and what is my total distance?">Summarize day</button>
+                  <button type="button" class="chip-btn" data-prompt="Set an alarm for 21:30 labeled Evening Check-in">Alarm 21:30</button>
+                  <button type="button" class="chip-btn" data-prompt="Find and pin the nearest railway station">Pin station</button>
+                  <button type="button" class="chip-btn" data-prompt="Trigger an immediate AI timeline summary now">Summary tool</button>
+                </div>
+                <button type="button" id="clear-chat-btn" class="text-[11px] text-slate-400 hover:text-white shrink-0 px-1.5 py-1" title="Clear chat history">
+                  Clear
+                </button>
+              </div>
+
+              <div id="agent-typing-indicator" class="agent-typing" hidden>
+                <span class="typing-dot"></span>
+                <span>GeoAI thinking &amp; running tools...</span>
+              </div>
+
+              <div id="agent-chat-feed" class="chat-feed space-y-2.5" aria-live="polite">
+                <div class="chat-msg chat-assistant">
+                  <p class="text-[10px] font-bold uppercase tracking-wider text-[#FC4C02] mb-0.5">NSR GeoAI Agent</p>
+                  <p>Ask about your route history, search &amp; pin any place, set time/geofence alarms, or control tracking via text or mic below.</p>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Floating/Docked Mic & Chat Command Bar -->
+      <form id="floating-agent-bar" class="floating-chat-bar glass-surface" aria-label="Voice and AI Agent Command Bar">
+        <button type="button" id="voice-mic-btn" class="mic-btn" aria-label="Speak command to AI Agent" title="Voice input (Web Speech API)">
+          <svg viewBox="0 0 24 24" class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M12 1a3 3 0 00-3 3v8a3 3 0 006 0V4a3 3 0 00-3-3z" />
+            <path stroke-linecap="round" stroke-linejoin="round" d="M19 10v2a7 7 0 01-14 0v-2M12 19v4M8 23h8" />
+          </svg>
+        </button>
+        <label for="agent-chat-input" class="sr-only">Ask AI Agent or run a location tool</label>
+        <input
+          id="agent-chat-input"
+          type="text"
+          autocomplete="off"
+          placeholder="Ask GeoAI: 'Where am I?' or 'Pin...'..."
+          class="chat-input"
+        >
+        <button type="submit" id="agent-send-btn" class="send-btn" aria-label="Send message to AI Agent">
+          <svg viewBox="0 0 24 24" class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M22 2L11 13M22 2l-7 20-4-9-9-4 20-7z" />
+          </svg>
+        </button>
+      </form>
+    </aside>
+
+    <!-- Full-Bleed Map Canvas (Mobile Full Screen / Laptop Right Column) -->
     <main class="map-stage" aria-label="Live Route Map">
       <div id="map" class="map-canvas" tabindex="0" role="region" aria-label="Interactive GPS Route Map"></div>
+
+      <!-- Floating Map Search & Map Layer Switcher -->
+      <div class="map-toolbar">
+        <form id="map-search-form" class="map-search-pill glass-surface" aria-label="Search and pin any place">
+          <label for="map-search-input" class="sr-only">Search place to pin on map</label>
+          <input
+            id="map-search-input"
+            type="search"
+            placeholder="Search place to pin..."
+            class="map-search-input"
+          >
+          <button type="submit" id="map-search-btn" class="map-search-btn" aria-label="Pin searched place">Pin</button>
+        </form>
+
+        <div class="map-style-switch glass-surface" role="group" aria-label="Map tile style">
+          <button type="button" class="map-style-btn is-active" data-map-style="dark">Dark</button>
+          <button type="button" class="map-style-btn" data-map-style="street">Street</button>
+          <button type="button" class="map-style-btn" data-map-style="satellite">Sat</button>
+        </div>
+      </div>
+
+      <!-- Quick Map Floating Locate FAB -->
+      <button type="button" id="map-locate-fab" class="map-locate-fab glass-surface" aria-label="Center map on my current location" title="Center on my current location">
+        <svg viewBox="0 0 24 24" class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+          <circle cx="12" cy="12" r="3" />
+          <path stroke-linecap="round" d="M12 2v3m0 14v3M2 12h3m14 0h3" />
+          <circle cx="12" cy="12" r="7" />
+        </svg>
+      </button>
+
       <div id="map-fallback-overlay" class="map-fallback" hidden aria-hidden="true">
         <div class="map-fallback-card">
           <div class="map-fallback-radar">
@@ -53,244 +374,8 @@
       </div>
     </main>
 
-    <!-- Top Floating HUD: "Where Am I?" Pill + 30-Min Countdown Ring + Settings -->
-    <header class="top-hud">
-      <div class="where-pill glass-surface" aria-live="polite">
-        <div class="where-pill-top">
-          <span class="brand-chip" title="heroox">heroox</span>
-          <span class="app-subtitle">NSR GeoAI 24x7</span>
-          <span id="gps-status-badge" class="status-badge status-idle">
-            <span class="status-dot" aria-hidden="true"></span>
-            <span id="gps-status-text">Standby</span>
-          </span>
-          <span id="net-status-badge" class="net-badge">Online</span>
-          <span id="wakelock-badge" class="wake-badge" title="Screen Wake Lock status">Wake: Off</span>
-        </div>
-        <div class="where-pill-body">
-          <div class="min-w-0 flex-1">
-            <div class="flex items-center gap-1.5">
-              <span class="text-[10px] font-bold uppercase tracking-widest text-[#FC4C02]">Where Am I?</span>
-              <span id="geocode-age-text" class="text-[10px] text-slate-400">Ready</span>
-            </div>
-            <p id="where-am-i-area" class="where-area">Tap Start to detect area &amp; route</p>
-            <p id="where-am-i-coords" class="where-coords">--.-----, --.-----</p>
-          </div>
-        </div>
-      </div>
-
-      <div class="top-hud-actions">
-        <button type="button" id="countdown-ring-btn" class="ring-button glass-surface" aria-label="30-minute AI summary countdown">
-          <svg class="ring-svg" viewBox="0 0 44 44" aria-hidden="true">
-            <circle class="ring-track" cx="22" cy="22" r="18"></circle>
-            <circle id="summary-ring-progress" class="ring-progress" cx="22" cy="22" r="18"></circle>
-          </svg>
-          <span id="summary-ring-label" class="ring-label">30:00</span>
-        </button>
-
-        <button type="button" id="open-settings-btn" class="icon-button glass-surface" aria-label="Open Settings" title="Settings &amp; API Key">
-          <svg viewBox="0 0 24 24" class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
-            <path stroke-linecap="round" stroke-linejoin="round" d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z" />
-            <circle cx="12" cy="12" r="3" />
-          </svg>
-        </button>
-      </div>
-    </header>
-
-    <!-- Live Status Toast Banner (non-blocking polite live feedback) -->
+    <!-- Live Status Toast Banner -->
     <div id="toast-banner" class="toast-banner" role="status" aria-live="polite" hidden></div>
-
-    <!-- Glassmorphic Bottom Sheet (4 Accessible Tabs) -->
-    <section id="bottom-sheet" class="bottom-sheet glass-surface sheet-mid" aria-label="Telemetry &amp; AI Sheet">
-      <div class="sheet-handle-row">
-        <button type="button" id="sheet-toggle-btn" class="sheet-handle-btn" aria-label="Toggle bottom sheet height" aria-expanded="false">
-          <span class="sheet-grip" aria-hidden="true"></span>
-        </button>
-      </div>
-
-      <!-- Accessible Single-Row Tablist -->
-      <div class="tablist" role="tablist" aria-label="NSR GeoAI Sections">
-        <button type="button" role="tab" id="tab-btn-map" data-tab="map" aria-selected="true" tabindex="0">Map</button>
-        <button type="button" role="tab" id="tab-btn-timeline" data-tab="timeline" aria-selected="false" tabindex="-1">AI Timeline</button>
-        <button type="button" role="tab" id="tab-btn-alarms" data-tab="alarms" aria-selected="false" tabindex="-1">Alarms</button>
-        <button type="button" role="tab" id="tab-btn-agent" data-tab="agent" aria-selected="false" tabindex="-1">AI Agent</button>
-      </div>
-
-      <div class="sheet-scroll-area">
-        <!-- TAB 1: MAP & TELEMETRY -->
-        <div role="tabpanel" id="panel-map" aria-labelledby="tab-btn-map" tabindex="0">
-          <div class="panel-inner space-y-3">
-            <!-- Strava-style Telemetry Grid -->
-            <div class="metrics-grid">
-              <div class="metric-card">
-                <span class="metric-label">24h Clock</span>
-                <strong id="stat-elapsed" class="metric-value font-mono">00:00:00</strong>
-              </div>
-              <div class="metric-card">
-                <span class="metric-label">Distance</span>
-                <strong id="stat-distance" class="metric-value font-mono">0.00 km</strong>
-              </div>
-              <div class="metric-card">
-                <span class="metric-label">Speed</span>
-                <strong id="stat-speed" class="metric-value font-mono">0.0 km/h</strong>
-              </div>
-              <div class="metric-card">
-                <span class="metric-label">Stops (&gt;5m)</span>
-                <strong id="stat-stops" class="metric-value font-mono">0</strong>
-              </div>
-            </div>
-
-            <!-- Tracker Control Strip -->
-            <div class="flex flex-wrap gap-2">
-              <button type="button" id="toggle-tracking-btn" class="btn-strava flex-1 min-w-[140px]">
-                <span id="toggle-tracking-label">Start 24h Tracking</span>
-              </button>
-              <button type="button" id="center-map-btn" class="btn-secondary" title="Center map on current position">
-                Recenter
-              </button>
-              <button type="button" id="demo-route-btn" class="btn-secondary" title="Simulate GPS route &amp; stop indoors">
-                Sim Route
-              </button>
-            </div>
-
-            <!-- Quick Field Note Form -->
-            <form id="quick-note-form" class="flex gap-2 items-center">
-              <label for="quick-note-input" class="sr-only">Add field note for AI timeline</label>
-              <input
-                id="quick-note-input"
-                type="text"
-                maxlength="240"
-                placeholder="Log quick note (e.g., Met team at Library Gate)..."
-                class="input-dark flex-1"
-              >
-              <button type="submit" id="save-note-btn" class="btn-secondary shrink-0">Save Note</button>
-            </form>
-
-            <!-- Stops & Visited Places Stream -->
-            <div class="section-box">
-              <div class="flex items-center justify-between mb-2">
-                <h2 class="text-xs font-bold uppercase tracking-wider text-slate-300">Recent Stops &amp; Places</h2>
-                <span id="points-count-badge" class="text-[11px] font-mono text-slate-400">0 pts</span>
-              </div>
-              <ul id="recent-stops-list" class="space-y-2 text-xs text-slate-300">
-                <li class="empty-hint">No stops or reverse-geocoded places logged yet today.</li>
-              </ul>
-            </div>
-          </div>
-        </div>
-
-        <!-- TAB 2: AI TIMELINE (30-MIN GEMINI SUMMARIES + EXPORT) -->
-        <div role="tabpanel" id="panel-timeline" aria-labelledby="tab-btn-timeline" hidden>
-          <div class="panel-inner space-y-3">
-            <div class="summary-cta-card">
-              <div class="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <h2 class="text-sm font-bold text-white">30-Min Gemini Timeline</h2>
-                  <p id="next-summary-hint" class="text-xs text-slate-400">Structured tags + 2-line activity summary</p>
-                </div>
-                <button type="button" id="generate-summary-btn" class="btn-strava text-xs">
-                  Generate AI Summary Now
-                </button>
-              </div>
-            </div>
-
-            <div class="flex flex-wrap gap-2">
-              <button type="button" id="export-json-btn" class="btn-secondary flex-1 text-xs">Export JSON</button>
-              <button type="button" id="export-report-btn" class="btn-secondary flex-1 text-xs">HTML / PDF Report</button>
-              <button type="button" id="sync-webhook-btn" class="btn-secondary flex-1 text-xs">Sync Sheet</button>
-            </div>
-
-            <div id="timeline-cards" class="space-y-2.5">
-              <div class="empty-hint">
-                No 30-minute AI summaries yet. Click &ldquo;Generate AI Summary Now&rdquo; after logging movement or notes.
-              </div>
-            </div>
-          </div>
-        </div>
-
-        <!-- TAB 3: ALARMS (TIME + GEOFENCE ALARMS) -->
-        <div role="tabpanel" id="panel-alarms" aria-labelledby="tab-btn-alarms" hidden>
-          <div class="panel-inner space-y-3">
-            <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-              <!-- Time Alarm Form -->
-              <form id="time-alarm-form" class="section-box space-y-2">
-                <h2 class="text-xs font-bold uppercase tracking-wider text-[#FC4C02]">Time Alarm</h2>
-                <div class="flex gap-2">
-                  <label for="time-alarm-time" class="sr-only">Alarm time (24h)</label>
-                  <input id="time-alarm-time" type="time" required class="input-dark w-28">
-                  <label for="time-alarm-label" class="sr-only">Alarm label</label>
-                  <input id="time-alarm-label" type="text" placeholder="Label (e.g., Hydrate)" maxlength="80" class="input-dark flex-1">
-                </div>
-                <button type="submit" class="btn-secondary w-full text-xs">Set Time Alarm</button>
-              </form>
-
-              <!-- Location Geofence Alarm Form -->
-              <form id="geo-alarm-form" class="section-box space-y-2">
-                <h2 class="text-xs font-bold uppercase tracking-wider text-sky-400">Geofence Alarm</h2>
-                <div class="flex gap-2">
-                  <label for="geo-alarm-place" class="sr-only">Target place query</label>
-                  <input id="geo-alarm-place" type="text" required placeholder="Place name (e.g., Central Park)" maxlength="120" class="input-dark flex-1">
-                  <label for="geo-alarm-radius" class="sr-only">Radius in meters</label>
-                  <input id="geo-alarm-radius" type="number" min="50" max="5000" step="50" value="250" class="input-dark w-20" title="Radius (meters)">
-                </div>
-                <button type="submit" id="add-geo-alarm-btn" class="btn-secondary w-full text-xs">Set Location Alarm</button>
-              </form>
-            </div>
-
-            <div class="section-box">
-              <div class="flex items-center justify-between mb-2">
-                <h2 class="text-xs font-bold uppercase tracking-wider text-slate-300">Active &amp; Past Alarms</h2>
-                <button type="button" id="test-chime-btn" class="text-[11px] font-semibold text-[#FC4C02] hover:underline">Test Ring</button>
-              </div>
-              <ul id="alarms-list" class="space-y-2 text-xs">
-                <li class="empty-hint">No time or geofence alarms set. Ask the AI Agent or create one above.</li>
-              </ul>
-            </div>
-          </div>
-        </div>
-
-        <!-- TAB 4: AI AGENT (GEMINI FUNCTION CALLING + VOICE) -->
-        <div role="tabpanel" id="panel-agent" aria-labelledby="tab-btn-agent" hidden>
-          <div class="panel-inner space-y-3">
-            <div class="flex flex-wrap gap-1.5" aria-label="Quick Agent Commands">
-              <button type="button" class="chip-btn" data-prompt="Where was I today and what is my total distance?">Summarize day so far</button>
-              <button type="button" class="chip-btn" data-prompt="Set an alarm for 21:30 labeled Evening Check-in">Time alarm 21:30</button>
-              <button type="button" class="chip-btn" data-prompt="Find and pin Connaught Place New Delhi on the map">Pin a place</button>
-              <button type="button" class="chip-btn" data-prompt="Trigger an immediate AI timeline summary now">Run summary tool</button>
-            </div>
-
-            <div id="agent-chat-feed" class="chat-feed space-y-2.5" aria-live="polite">
-              <div class="chat-msg chat-assistant">
-                <p class="text-[10px] font-bold uppercase tracking-wider text-[#FC4C02] mb-0.5">NSR GeoAI Agent</p>
-                <p>Ready with 5 map &amp; memory tools (<code>searchAndPinLocation</code>, <code>setTimeAlarm</code>, <code>setLocationAlarm</code>, <code>queryLocationHistory</code>, <code>controlTracker</code>). Tap the mic or ask anything below.</p>
-              </div>
-            </div>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <!-- Floating Mic & Chat Command Bar -->
-    <form id="floating-agent-bar" class="floating-chat-bar glass-surface" aria-label="Voice and AI Agent Command Bar">
-      <button type="button" id="voice-mic-btn" class="mic-btn" aria-label="Speak command to AI Agent" title="Voice input (Web Speech API)">
-        <svg viewBox="0 0 24 24" class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
-          <path stroke-linecap="round" stroke-linejoin="round" d="M12 1a3 3 0 00-3 3v8a3 3 0 006 0V4a3 3 0 00-3-3z" />
-          <path stroke-linecap="round" stroke-linejoin="round" d="M19 10v2a7 7 0 01-14 0v-2M12 19v4M8 23h8" />
-        </svg>
-      </button>
-      <label for="agent-chat-input" class="sr-only">Ask AI Agent or run a location tool</label>
-      <input
-        id="agent-chat-input"
-        type="text"
-        autocomplete="off"
-        placeholder="Ask GeoAI or speak: 'Where was I at 2 PM?'..."
-        class="chat-input"
-      >
-      <button type="submit" id="agent-send-btn" class="send-btn" aria-label="Send message to AI Agent">
-        <svg viewBox="0 0 24 24" class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true">
-          <path stroke-linecap="round" stroke-linejoin="round" d="M22 2L11 13M22 2l-7 20-4-9-9-4 20-7z" />
-        </svg>
-      </button>
-    </form>
   </div>
 
   <!-- Native Settings Modal Dialog -->

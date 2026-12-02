@@ -23,8 +23,10 @@ import {
   haversineMeters,
   formatDistance,
   shouldReverseGeocode,
+  shouldAcceptSegment,
   reverseGeocodeNominatim,
   searchPlaceNominatim,
+  fetchApproximateIpLocation,
   StopDetector,
   getDemoWaypoint
 } from './geo.js';
@@ -33,6 +35,7 @@ import {
   escapeHtml,
   buildDailyExportPayload,
   downloadJsonExport,
+  downloadGpxExport,
   downloadHtmlReport,
   renderDailyReportHtml,
   syncToAppsScriptWebhook
@@ -56,7 +59,7 @@ const state = {
   lastGeocodeLat: null,
   lastGeocodeLng: null,
   lastGeocodeAtMs: 0,
-  currentArea: 'Tap Start to detect area & route',
+  currentArea: 'Detecting your current location...',
   watchId: null,
   wakeLock: null,
   worker: null,
@@ -64,10 +67,15 @@ const state = {
   stopDetector: new StopDetector({ radiusMeters: 50, minDurationMs: 5 * 60 * 1000 }),
   audioController: new AlarmAudioController(),
   ringingAlarm: null,
+  alarmCheckInFlight: false,
   summaryInFlight: false,
   map: null,
+  tileLayer: null,
+  mapStyle: 'dark',
   polyline: null,
   currentMarker: null,
+  accuracyCircle: null,
+  followUser: true,
   pinLayerGroup: null,
   alarmLayerGroup: null,
   stopLayerGroup: null,
@@ -83,19 +91,22 @@ const dom = {};
 
 function cacheDom() {
   const ids = [
-    'map', 'map-fallback-overlay', 'map-fallback-coords',
+    'map', 'map-fallback-overlay', 'map-fallback-coords', 'map-locate-fab',
+    'map-search-form', 'map-search-input', 'map-search-btn',
     'gps-status-badge', 'gps-status-text', 'net-status-badge', 'wakelock-badge',
-    'geocode-age-text', 'where-am-i-area', 'where-am-i-coords',
+    'geocode-age-text', 'where-am-i-area', 'where-am-i-coords', 'locate-me-btn',
+    'location-help-box', 'location-help-text',
     'countdown-ring-btn', 'summary-ring-progress', 'summary-ring-label',
     'open-settings-btn', 'toast-banner', 'bottom-sheet', 'sheet-toggle-btn',
     'stat-elapsed', 'stat-distance', 'stat-speed', 'stat-stops',
-    'toggle-tracking-btn', 'toggle-tracking-label', 'center-map-btn', 'demo-route-btn',
+    'toggle-tracking-btn', 'toggle-tracking-label', 'center-map-btn', 'follow-toggle-btn', 'demo-route-btn',
     'quick-note-form', 'quick-note-input', 'points-count-badge', 'recent-stops-list',
-    'generate-summary-btn', 'export-json-btn', 'export-report-btn', 'sync-webhook-btn',
+    'pins-count-badge', 'pinned-places-list', 'notes-count-badge', 'field-notes-list',
+    'generate-summary-btn', 'export-json-btn', 'export-gpx-btn', 'export-report-btn', 'sync-webhook-btn',
     'timeline-cards', 'next-summary-hint',
     'time-alarm-form', 'time-alarm-time', 'time-alarm-label',
     'geo-alarm-form', 'geo-alarm-place', 'geo-alarm-radius', 'alarms-list', 'test-chime-btn',
-    'agent-chat-feed', 'floating-agent-bar', 'voice-mic-btn', 'agent-chat-input',
+    'clear-chat-btn', 'agent-typing-indicator', 'agent-chat-feed', 'floating-agent-bar', 'voice-mic-btn', 'agent-chat-input',
     'settings-dialog', 'close-settings-btn', 'cancel-settings-btn', 'settings-form',
     'setting-gemini-key', 'setting-webhook-url', 'setting-summary-interval', 'clear-data-btn',
     'alarm-ring-dialog', 'alarm-ring-kind', 'alarm-ring-title', 'alarm-ring-detail',
@@ -109,6 +120,8 @@ function cacheDom() {
   dom.tabs = Array.from(document.querySelectorAll('[role="tab"]'));
   dom.panels = Array.from(document.querySelectorAll('[role="tabpanel"]'));
   dom.chipButtons = Array.from(document.querySelectorAll('.chip-btn'));
+  dom.mapStage = document.querySelector('.map-stage');
+  dom.mapStyleButtons = Array.from(document.querySelectorAll('[data-map-style]'));
 }
 
 let toastTimer = null;
@@ -139,30 +152,64 @@ function formatCountdownMS(ms) {
 
 /* ---------------- LEAFLET MAP ---------------- */
 
+function updateFollowButtonUI() {
+  const btn = dom['follow-toggle-btn'];
+  if (!btn) return;
+  btn.textContent = state.followUser ? 'Follow: On' : 'Follow: Off';
+  btn.setAttribute('aria-pressed', state.followUser ? 'true' : 'false');
+}
+
+function setMapStyle(styleKey) {
+  state.mapStyle = styleKey;
+  if (dom.mapStage) {
+    dom.mapStage.classList.remove('style-dark', 'style-street', 'style-satellite');
+    dom.mapStage.classList.add(`style-${styleKey}`);
+  }
+  for (const btn of dom.mapStyleButtons || []) {
+    btn.classList.toggle('is-active', btn.dataset.mapStyle === styleKey);
+  }
+  if (!state.map || typeof L === 'undefined') return;
+  if (state.tileLayer) {
+    state.tileLayer.remove();
+  }
+  const isSat = styleKey === 'satellite';
+  const tileUrl = isSat
+    ? 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}'
+    : 'https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png';
+  const attrib = isSat
+    ? 'Tiles &copy; Esri'
+    : '&copy; OpenStreetMap contributors';
+
+  state.tileLayer = L.tileLayer(tileUrl, { maxZoom: 19, attribution: attrib }).addTo(state.map);
+  state.tileLayer.on('tileerror', () => {
+    if (!navigator.onLine && dom['map-fallback-overlay']) {
+      dom['map-fallback-overlay'].hidden = false;
+    }
+  });
+}
+
 function initMap() {
   if (typeof L === 'undefined') {
     if (dom['map-fallback-overlay']) dom['map-fallback-overlay'].hidden = false;
     return;
   }
 
-  const startCenter = state.points.length
+  const hasPoints = state.points.length > 0;
+  const startCenter = hasPoints
     ? [state.points[state.points.length - 1].lat, state.points[state.points.length - 1].lng]
-    : [28.6139, 77.2090];
+    : [22.5, 79.0];
 
   state.map = L.map(dom.map, {
     zoomControl: false,
     attributionControl: true
-  }).setView(startCenter, 15);
+  }).setView(startCenter, hasPoints ? 15 : 5);
 
-  const tiles = L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
-    maxZoom: 19,
-    attribution: '&copy; OpenStreetMap contributors'
-  }).addTo(state.map);
+  L.control.zoom({ position: 'topright' }).addTo(state.map);
+  setMapStyle(state.mapStyle || 'dark');
 
-  tiles.on('tileerror', () => {
-    if (!navigator.onLine && dom['map-fallback-overlay']) {
-      dom['map-fallback-overlay'].hidden = false;
-    }
+  state.map.on('dragstart', () => {
+    state.followUser = false;
+    updateFollowButtonUI();
   });
 
   state.polyline = L.polyline([], {
@@ -175,6 +222,13 @@ function initMap() {
   state.pinLayerGroup = L.layerGroup().addTo(state.map);
   state.alarmLayerGroup = L.layerGroup().addTo(state.map);
   state.stopLayerGroup = L.layerGroup().addTo(state.map);
+
+  if (typeof ResizeObserver !== 'undefined' && dom.map) {
+    const ro = new ResizeObserver(() => {
+      state.map?.invalidateSize();
+    });
+    ro.observe(dom.map);
+  }
 }
 
 function syncMapOverlays() {
@@ -188,16 +242,37 @@ function syncMapOverlays() {
 
   const focusPos = state.currentPos || (state.points.length ? state.points[state.points.length - 1] : null);
   if (focusPos) {
+    const accRadius = Math.max(12, Math.min(4500, Number(focusPos.accuracy) || 20));
+    if (!state.accuracyCircle) {
+      state.accuracyCircle = L.circle([focusPos.lat, focusPos.lng], {
+        radius: accRadius,
+        color: focusPos.isApproximate ? '#38BDF8' : '#FC4C02',
+        weight: 1,
+        fillColor: focusPos.isApproximate ? '#38BDF8' : '#FC4C02',
+        fillOpacity: 0.1
+      }).addTo(state.map);
+    } else {
+      state.accuracyCircle.setLatLng([focusPos.lat, focusPos.lng]);
+      state.accuracyCircle.setRadius(accRadius);
+      state.accuracyCircle.setStyle({
+        color: focusPos.isApproximate ? '#38BDF8' : '#FC4C02',
+        fillColor: focusPos.isApproximate ? '#38BDF8' : '#FC4C02'
+      });
+    }
+
     if (!state.currentMarker) {
       state.currentMarker = L.circleMarker([focusPos.lat, focusPos.lng], {
         radius: 8,
         color: '#FFFFFF',
         weight: 2.5,
-        fillColor: '#FC4C02',
+        fillColor: focusPos.isApproximate ? '#38BDF8' : '#FC4C02',
         fillOpacity: 1
       }).addTo(state.map);
     } else {
       state.currentMarker.setLatLng([focusPos.lat, focusPos.lng]);
+      state.currentMarker.setStyle({
+        fillColor: focusPos.isApproximate ? '#38BDF8' : '#FC4C02'
+      });
     }
   }
 
@@ -339,15 +414,25 @@ async function ingestGpsCoordinate({
 }) {
   const dayKey = getLocalDayKey(timestamp);
   const prev = state.points[state.points.length - 1];
-  let segmentDistM = 0;
+  const isSim = modeLabel === 'Sim Walk' || modeLabel === 'Sim Route';
+  const segCheck = shouldAcceptSegment({
+    prevPoint: prev,
+    lat,
+    lng,
+    accuracy,
+    timestamp,
+    isSimulated: isSim
+  });
+
+  if (!segCheck.acceptPoint) return;
+
+  const segmentDistM = segCheck.addDistanceMeters;
   let computedSpeed = speedKmh;
 
   if (prev) {
-    segmentDistM = haversineMeters(prev.lat, prev.lng, lat, lng);
-    // Ignore tiny GPS jitter < 2m unless override or speed provided
     const deltaHours = Math.max(0.0005, (timestamp - prev.timestamp) / 3600000);
     if (computedSpeed === null) {
-      computedSpeed = Math.min(180, (segmentDistM / 1000) / deltaHours);
+      computedSpeed = segmentDistM === 0 ? 0 : Math.min(180, (segmentDistM / 1000) / deltaHours);
     }
     state.session.totalDistanceKm = (state.session.totalDistanceKm || 0) + (segmentDistM / 1000);
   } else if (computedSpeed === null) {
@@ -461,10 +546,132 @@ async function ingestGpsCoordinate({
 
   renderDashboard();
   syncMapOverlays();
-  if (state.map && state.points.length <= 2) {
-    state.map.setView([lat, lng], 16);
+  if (state.map && state.followUser) {
+    if (state.points.length <= 1) state.map.setView([lat, lng], 16);
+    else state.map.panTo([lat, lng], { animate: true });
   }
   await checkAndFireAlarms(timestamp);
+}
+
+async function locateCurrentUser({ quiet = false } = {}) {
+  const locateBtn = dom['locate-me-btn'];
+  if (locateBtn) {
+    locateBtn.disabled = true;
+    locateBtn.textContent = 'Locating...';
+  }
+  if (dom['gps-status-text']) dom['gps-status-text'].textContent = 'Locating...';
+  if (dom['geocode-age-text']) dom['geocode-age-text'].textContent = 'Checking GPS';
+
+  const restoreLocateBtn = () => {
+    if (locateBtn) {
+      locateBtn.disabled = false;
+      locateBtn.textContent = 'Locate Me';
+    }
+  };
+
+  const applyResolvedPosition = async ({ lat, lng, accuracy, areaLabel = '', isApproximate = false }) => {
+    state.followUser = true;
+    updateFollowButtonUI();
+    state.currentPos = { lat, lng, accuracy, timestamp: Date.now(), isApproximate };
+    renderDashboard();
+
+    if (dom['location-help-box']) {
+      dom['location-help-box'].hidden = !isApproximate;
+    }
+
+    if (dom['gps-status-badge'] && dom['gps-status-text']) {
+      if (isApproximate) {
+        dom['gps-status-badge'].className = 'status-badge status-approx';
+        dom['gps-status-text'].textContent = 'City Approx';
+      } else {
+        dom['gps-status-badge'].className = 'status-badge status-live';
+        dom['gps-status-text'].textContent = state.session.isTracking ? 'Live GPS' : 'GPS Ready';
+      }
+    }
+
+    if (dom['where-am-i-coords']) {
+      dom['where-am-i-coords'].textContent = `${lat.toFixed(5)}, ${lng.toFixed(5)} · ±${Math.round(accuracy)}m`;
+    }
+
+    if (state.map) {
+      state.map.setView([lat, lng], isApproximate ? 12 : 16, { animate: true });
+    }
+    syncMapOverlays();
+
+    if (areaLabel) {
+      state.currentArea = areaLabel;
+      if (dom['where-am-i-area']) dom['where-am-i-area'].textContent = areaLabel;
+      if (dom['geocode-age-text']) dom['geocode-age-text'].textContent = isApproximate ? 'IP City Fallback' : 'Detected';
+    } else if (navigator.onLine) {
+      if (dom['geocode-age-text']) dom['geocode-age-text'].textContent = 'Finding street...';
+      const geo = await reverseGeocodeNominatim(lat, lng);
+      if (geo) {
+        state.currentArea = geo.shortArea;
+        if (dom['where-am-i-area']) dom['where-am-i-area'].textContent = geo.shortArea;
+        if (dom['geocode-age-text']) {
+          dom['geocode-age-text'].textContent = `Live ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
+        }
+      } else {
+        state.currentArea = `${lat.toFixed(4)}, ${lng.toFixed(4)}`;
+        if (dom['where-am-i-area']) dom['where-am-i-area'].textContent = state.currentArea;
+        if (dom['geocode-age-text']) dom['geocode-age-text'].textContent = 'GPS Coords';
+      }
+    }
+  };
+
+  try {
+    if ('geolocation' in navigator) {
+      const gpsPos = await new Promise((resolve) => {
+        navigator.geolocation.getCurrentPosition(
+          (pos) => resolve({ ok: true, pos }),
+          (err) => resolve({ ok: false, err }),
+          { enableHighAccuracy: true, timeout: 9000, maximumAge: 30000 }
+        );
+      });
+
+      if (gpsPos.ok) {
+        await applyResolvedPosition({
+          lat: gpsPos.pos.coords.latitude,
+          lng: gpsPos.pos.coords.longitude,
+          accuracy: gpsPos.pos.coords.accuracy || 20,
+          isApproximate: false
+        });
+        if (!quiet) showToast(`Located: ${state.currentArea}`);
+        return;
+      }
+
+      if (dom['location-help-text'] && gpsPos.err?.code === 1) {
+        dom['location-help-text'].innerHTML = 'Location permission blocked. Allow <strong>Location</strong> in browser address bar, then click <strong>Locate Me</strong>.';
+      } else if (dom['location-help-text']) {
+        dom['location-help-text'].innerHTML = 'Exact browser GPS unavailable/timed out. Showing approximate city — enable Location Services and click <strong>Locate Me</strong> for street GPS.';
+      }
+    }
+
+    const ipLoc = await fetchApproximateIpLocation();
+    if (ipLoc) {
+      await applyResolvedPosition({
+        lat: ipLoc.lat,
+        lng: ipLoc.lng,
+        accuracy: ipLoc.accuracy,
+        areaLabel: ipLoc.shortArea,
+        isApproximate: true
+      });
+      if (!quiet) showToast(`Centered near ${ipLoc.shortArea}`);
+      return;
+    }
+
+    if (dom['gps-status-badge'] && dom['gps-status-text']) {
+      dom['gps-status-badge'].className = 'status-badge status-idle';
+      dom['gps-status-text'].textContent = 'Location Off';
+    }
+    if (dom['location-help-box']) dom['location-help-box'].hidden = false;
+    if (!state.points.length && dom['where-am-i-area']) {
+      dom['where-am-i-area'].textContent = 'Allow browser Location or click Locate Me';
+    }
+    if (!quiet) showToast('Could not detect location — allow Location permission in browser.');
+  } finally {
+    restoreLocateBtn();
+  }
 }
 
 function startGeolocationWatch() {
@@ -472,6 +679,7 @@ function startGeolocationWatch() {
   try {
     state.watchId = navigator.geolocation.watchPosition(
       (pos) => {
+        if (dom['location-help-box']) dom['location-help-box'].hidden = true;
         const speedKmh = Number.isFinite(pos.coords.speed) && pos.coords.speed !== null
           ? Math.max(0, pos.coords.speed * 3.6)
           : null;
@@ -486,12 +694,13 @@ function startGeolocationWatch() {
       },
       (err) => {
         if (dom['gps-status-text']) dom['gps-status-text'].textContent = err.code === 1 ? 'GPS Denied' : 'GPS Search';
-        showToast('GPS signal unavailable here — you can test anytime with Sim Route.');
+        if (dom['location-help-box']) dom['location-help-box'].hidden = false;
+        showToast('GPS signal unavailable — allow browser Location or check device GPS.');
       },
       { enableHighAccuracy: true, maximumAge: 5000, timeout: 15000 }
     );
   } catch {
-    showToast('Geolocation unavailable — use Sim Route for testing.');
+    showToast('Geolocation unavailable in this browser.');
   }
 }
 
@@ -555,13 +764,28 @@ async function runDemoStep() {
     updateTrackingButtonUI();
   }
 
-  const wp = getDemoWaypoint(state.session.demoStepIndex || 0);
-  state.session.demoStepIndex = (state.session.demoStepIndex || 0) + 1;
-  saveSessionState({ demoStepIndex: state.session.demoStepIndex, isTracking: true });
+  let anchorLat = state.session.demoAnchorLat;
+  let anchorLng = state.session.demoAnchorLng;
+  if (!anchorLat || !anchorLng) {
+    anchorLat = state.currentPos?.lat ?? 28.6139;
+    anchorLng = state.currentPos?.lng ?? 77.2090;
+  }
 
+  const stepIdx = state.session.demoStepIndex || 0;
+  const wp = getDemoWaypoint(stepIdx, anchorLat, anchorLng);
+  state.session.demoStepIndex = stepIdx + 1;
+  state.session.demoAnchorLat = anchorLat;
+  state.session.demoAnchorLng = anchorLng;
+  saveSessionState({
+    demoStepIndex: state.session.demoStepIndex,
+    demoAnchorLat: anchorLat,
+    demoAnchorLng: anchorLng,
+    isTracking: true
+  });
+
+  state.followUser = true;
   const now = Date.now();
   if (wp.simDwellMs && state.stopDetector.anchorPoint) {
-    // Advance anchor timestamp backward in memory cleanly so StopDetector exercises >5 min dwell!
     state.stopDetector.anchorPoint.timestamp = now - wp.simDwellMs;
   }
 
@@ -572,10 +796,10 @@ async function runDemoStep() {
     speedKmh: wp.speedKmh,
     timestamp: now,
     overridePlaceName: wp.label,
-    modeLabel: 'Sim Route'
+    modeLabel: 'Sim Walk'
   });
 
-  if (state.map) state.map.panTo([wp.lat, wp.lng]);
+  if (state.map) state.map.setView([wp.lat, wp.lng], Math.max(state.map.getZoom(), 15));
 }
 
 /* ---------------- SUMMARIES ---------------- */
@@ -638,6 +862,7 @@ async function triggerAiSummary(origin = 'manual') {
 /* ---------------- ALARMS ENGINE ---------------- */
 
 async function checkAndFireAlarms(nowMs) {
+  if (state.ringingAlarm || state.alarmCheckInFlight) return;
   const hits = evaluateAlarms(state.alarms, {
     nowMs,
     currentLat: state.currentPos?.lat ?? null,
@@ -646,26 +871,31 @@ async function checkAndFireAlarms(nowMs) {
 
   if (hits.length === 0) return;
 
-  const firstHit = hits[0];
-  firstHit.alarm.triggered = true;
-  firstHit.alarm.lastTriggeredAt = nowMs;
-  await putRecord('alarms', firstHit.alarm);
-  renderAlarms();
+  state.alarmCheckInFlight = true;
+  try {
+    const firstHit = hits[0];
+    firstHit.alarm.triggered = true;
+    firstHit.alarm.lastTriggeredAt = nowMs;
+    state.ringingAlarm = firstHit.alarm;
+    await putRecord('alarms', firstHit.alarm);
+    renderAlarms();
 
-  state.ringingAlarm = firstHit.alarm;
-  if (dom['alarm-ring-kind']) {
-    dom['alarm-ring-kind'].textContent = firstHit.alarm.kind === 'geofence' ? 'Geofence Triggered' : 'Time Alarm Triggered';
-  }
-  if (dom['alarm-ring-title']) {
-    dom['alarm-ring-title'].textContent = firstHit.alarm.label || firstHit.alarm.placeQuery || 'Alarm';
-  }
-  if (dom['alarm-ring-detail']) {
-    dom['alarm-ring-detail'].textContent = firstHit.reasonDetail;
-  }
+    if (dom['alarm-ring-kind']) {
+      dom['alarm-ring-kind'].textContent = firstHit.alarm.kind === 'geofence' ? 'Geofence Triggered' : 'Time Alarm Triggered';
+    }
+    if (dom['alarm-ring-title']) {
+      dom['alarm-ring-title'].textContent = firstHit.alarm.label || firstHit.alarm.placeQuery || 'Alarm';
+    }
+    if (dom['alarm-ring-detail']) {
+      dom['alarm-ring-detail'].textContent = firstHit.reasonDetail;
+    }
 
-  state.audioController.startRinging();
-  if (dom['alarm-ring-dialog'] && !dom['alarm-ring-dialog'].open) {
-    dom['alarm-ring-dialog'].showModal();
+    state.audioController.startRinging();
+    if (dom['alarm-ring-dialog'] && !dom['alarm-ring-dialog'].open) {
+      dom['alarm-ring-dialog'].showModal();
+    }
+  } finally {
+    state.alarmCheckInFlight = false;
   }
 }
 
@@ -674,10 +904,12 @@ async function checkAndFireAlarms(nowMs) {
 function buildToolHandlers() {
   return {
     async searchAndPinLocation({ placeQuery }) {
-      const geo = await searchPlaceNominatim(placeQuery);
+      const geo = await searchPlaceNominatim(placeQuery, {
+        nearLat: state.currentPos?.lat,
+        nearLng: state.currentPos?.lng
+      });
       let resolved = geo;
       if (!resolved) {
-        // Offline / clean fallback coordinate near current location or Connaught Place
         const baseLat = state.currentPos?.lat ?? 28.6315;
         const baseLng = state.currentPos?.lng ?? 77.2167;
         resolved = {
@@ -701,8 +933,11 @@ function buildToolHandlers() {
         createdAt: Date.now()
       });
       state.pins.push(pin);
+      state.followUser = false;
+      updateFollowButtonUI();
+      renderDashboard();
       syncMapOverlays();
-      if (state.map) state.map.setView([resolved.lat, resolved.lng], 15);
+      if (state.map) state.map.setView([resolved.lat, resolved.lng], 15, { animate: true });
 
       const distText = distMeters !== null ? `${formatDistance(distMeters)} from current location` : 'no active GPS fix yet';
       return {
@@ -738,7 +973,10 @@ function buildToolHandlers() {
     },
 
     async setLocationAlarm({ placeQuery, radiusMeters = 250 }) {
-      const geo = await searchPlaceNominatim(placeQuery);
+      const geo = await searchPlaceNominatim(placeQuery, {
+        nearLat: state.currentPos?.lat,
+        nearLng: state.currentPos?.lng
+      });
       const radius = Math.max(50, Math.min(5000, Number(radiusMeters) || 250));
       const lat = geo?.lat ?? (state.currentPos?.lat ?? 28.6139);
       const lng = geo?.lng ?? (state.currentPos?.lng ?? 77.2090);
@@ -831,22 +1069,27 @@ async function handleAgentPrompt(rawText) {
   state.chatHistory.push(userEntry);
   renderChatFeed();
 
-  const handlers = buildToolHandlers();
-  const res = await runAgentTurn({
-    apiKey: state.settings.geminiApiKey,
-    userText: text,
-    history: state.chatHistory.slice(-8),
-    toolHandlers: handlers
-  });
+  if (dom['agent-typing-indicator']) dom['agent-typing-indicator'].hidden = false;
+  try {
+    const handlers = buildToolHandlers();
+    const res = await runAgentTurn({
+      apiKey: state.settings.geminiApiKey,
+      userText: text,
+      history: state.chatHistory.slice(-8),
+      toolHandlers: handlers
+    });
 
-  const botEntry = await addRecord('chatHistory', {
-    role: 'assistant',
-    text: res.text,
-    toolCalls: (res.toolTraces || []).map((t) => ({ name: t.name, args: t.args })),
-    timestamp: Date.now()
-  });
-  state.chatHistory.push(botEntry);
-  renderChatFeed();
+    const botEntry = await addRecord('chatHistory', {
+      role: 'assistant',
+      text: res.text,
+      toolCalls: (res.toolTraces || []).map((t) => ({ name: t.name, args: t.args })),
+      timestamp: Date.now()
+    });
+    state.chatHistory.push(botEntry);
+    renderChatFeed();
+  } finally {
+    if (dom['agent-typing-indicator']) dom['agent-typing-indicator'].hidden = true;
+  }
 }
 
 /* ---------------- RENDERERS ---------------- */
@@ -856,6 +1099,60 @@ function renderDashboard() {
   if (dom['stat-speed']) dom['stat-speed'].textContent = `${(state.session.lastSpeedKmh || 0).toFixed(1)} km/h`;
   if (dom['stat-stops']) dom['stat-stops'].textContent = String(state.stops.length);
   if (dom['points-count-badge']) dom['points-count-badge'].textContent = `${state.points.length} pts`;
+  if (dom['pins-count-badge']) dom['pins-count-badge'].textContent = `${state.pins.length} pins`;
+  if (dom['notes-count-badge']) dom['notes-count-badge'].textContent = `${state.notes.length} notes`;
+
+  if (dom['pinned-places-list']) {
+    if (!state.pins.length) {
+      dom['pinned-places-list'].innerHTML = '<li class="empty-hint">Use the map search bar or AI Agent to pin a place and track distance.</li>';
+    } else {
+      dom['pinned-places-list'].innerHTML = [...state.pins]
+        .reverse()
+        .map((pin) => {
+          const liveDist = state.currentPos
+            ? haversineMeters(state.currentPos.lat, state.currentPos.lng, pin.lat, pin.lng)
+            : pin.distanceMeters;
+          const distLabel = Number.isFinite(liveDist) ? formatDistance(liveDist) : '--';
+          return `
+            <li class="p-2 rounded-lg bg-sky-500/10 border border-sky-500/25 flex items-center justify-between gap-2">
+              <div class="min-w-0 flex-1">
+                <p class="font-bold text-sky-200 truncate">${escapeHtml(pin.placeQuery)}</p>
+                <p class="text-[11px] text-slate-400 truncate">${escapeHtml(distLabel)} &middot; ${escapeHtml(pin.displayName)}</p>
+              </div>
+              <div class="flex items-center gap-1 shrink-0">
+                <button type="button" data-pin-fly="${pin.id}" class="btn-secondary text-[10px] px-2 py-1" title="Center map on pin">Fly</button>
+                <button type="button" data-pin-alarm="${pin.id}" class="btn-secondary text-[10px] px-2 py-1 text-sky-300" title="Set 250m geofence alert">+Alert</button>
+                <button type="button" data-pin-delete="${pin.id}" class="btn-danger-outline text-[10px] px-2 py-1" aria-label="Delete pin">✕</button>
+              </div>
+            </li>
+          `;
+        })
+        .join('');
+    }
+  }
+
+  if (dom['field-notes-list']) {
+    if (!state.notes.length) {
+      dom['field-notes-list'].innerHTML = '<li class="empty-hint">No field notes saved yet.</li>';
+    } else {
+      dom['field-notes-list'].innerHTML = [...state.notes]
+        .reverse()
+        .slice(0, 6)
+        .map((n) => {
+          const t = n.timestamp ? new Date(n.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '';
+          return `
+            <li class="p-2 rounded-lg bg-emerald-500/10 border border-emerald-500/25 flex items-center justify-between gap-2">
+              <div class="min-w-0 flex-1">
+                <p class="text-slate-100 text-xs">${escapeHtml(n.text)}</p>
+                <p class="text-[10px] text-slate-400">${escapeHtml(t)}${n.placeName ? ` &middot; ${escapeHtml(n.placeName)}` : ''}</p>
+              </div>
+              <button type="button" data-note-delete="${n.id}" class="btn-danger-outline text-[10px] px-2 py-1 shrink-0" aria-label="Delete field note">✕</button>
+            </li>
+          `;
+        })
+        .join('');
+    }
+  }
 
   const list = dom['recent-stops-list'];
   if (!list) return;
@@ -890,7 +1187,7 @@ function renderDashboard() {
 
   list.innerHTML = items.length
     ? items.join('')
-    : '<li class="empty-hint">No stops or reverse-geocoded places logged yet today.</li>';
+    : '<li class="empty-hint">Start tracking to record your live route, detected places, and &gt;5 min stops.</li>';
 }
 
 function renderTimeline() {
@@ -1118,18 +1415,114 @@ function bindEvents() {
     else startTracking();
   });
 
+  const handleLocateAction = () => {
+    state.followUser = true;
+    updateFollowButtonUI();
+    locateCurrentUser({ quiet: false });
+  };
+  dom['locate-me-btn']?.addEventListener('click', handleLocateAction);
+  dom['map-locate-fab']?.addEventListener('click', handleLocateAction);
+
+  dom['follow-toggle-btn']?.addEventListener('click', () => {
+    state.followUser = !state.followUser;
+    updateFollowButtonUI();
+    if (state.followUser && state.currentPos && state.map) {
+      state.map.panTo([state.currentPos.lat, state.currentPos.lng], { animate: true });
+    }
+    showToast(state.followUser ? 'Auto-Follow enabled' : 'Auto-Follow paused while browsing map');
+  });
+
   dom['center-map-btn']?.addEventListener('click', () => {
-    if (!state.map) return;
-    if (state.currentPos) state.map.setView([state.currentPos.lat, state.currentPos.lng], 16);
-    else if (state.points.length) {
+    state.followUser = true;
+    updateFollowButtonUI();
+    if (state.currentPos && state.map) {
+      state.map.setView([state.currentPos.lat, state.currentPos.lng], state.currentPos.isApproximate ? 13 : 16, { animate: true });
+      showToast(`Centered at ${state.currentArea}`);
+      return;
+    }
+    if (state.points.length && state.map) {
       const last = state.points[state.points.length - 1];
-      state.map.setView([last.lat, last.lng], 16);
+      state.map.setView([last.lat, last.lng], 16, { animate: true });
+      return;
+    }
+    locateCurrentUser({ quiet: false });
+  });
+
+  // Map Toolbar Search & Map Style Layer Switcher
+  dom['map-search-form']?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const query = dom['map-search-input']?.value.trim();
+    if (!query) return;
+    const btn = dom['map-search-btn'];
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = '...';
+    }
+    try {
+      const res = await buildToolHandlers().searchAndPinLocation({ placeQuery: query });
+      dom['map-search-input'].value = '';
+      showToast(res.message);
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = 'Pin';
+      }
     }
   });
 
+  for (const styleBtn of dom.mapStyleButtons || []) {
+    styleBtn.addEventListener('click', () => {
+      setMapStyle(styleBtn.dataset.mapStyle || 'dark');
+    });
+  }
+
   dom['demo-route-btn']?.addEventListener('click', () => runDemoStep());
 
-  // Field Note Form
+  // Pinned Places Delegation (Fly / +Alert 250m / Delete)
+  dom['pinned-places-list']?.addEventListener('click', async (e) => {
+    const flyBtn = e.target.closest('[data-pin-fly]');
+    const alarmBtn = e.target.closest('[data-pin-alarm]');
+    const delBtn = e.target.closest('[data-pin-delete]');
+
+    if (flyBtn) {
+      const pin = state.pins.find((p) => p.id === Number(flyBtn.dataset.pinFly));
+      if (pin && state.map) {
+        state.followUser = false;
+        updateFollowButtonUI();
+        state.map.setView([pin.lat, pin.lng], 16, { animate: true });
+        showToast(`Viewing ${pin.placeQuery}`);
+      }
+    } else if (alarmBtn) {
+      const pin = state.pins.find((p) => p.id === Number(alarmBtn.dataset.pinAlarm));
+      if (pin) {
+        const alarm = await addRecord('alarms', {
+          kind: 'geofence',
+          placeQuery: pin.placeQuery,
+          label: `Arrive: ${pin.placeQuery}`,
+          lat: pin.lat,
+          lng: pin.lng,
+          radiusMeters: 250,
+          enabled: true,
+          triggered: false,
+          lastTriggeredAt: 0,
+          createdAt: Date.now()
+        });
+        state.alarms.push(alarm);
+        renderAlarms();
+        syncMapOverlays();
+        showToast(`250m geofence armed for "${pin.placeQuery}"`);
+      }
+    } else if (delBtn) {
+      const id = Number(delBtn.dataset.pinDelete);
+      await deleteRecord('pins', id);
+      state.pins = state.pins.filter((p) => p.id !== id);
+      renderDashboard();
+      syncMapOverlays();
+      showToast('Removed pin');
+    }
+  });
+
+  // Field Note Form & Delete Delegation
   dom['quick-note-form']?.addEventListener('submit', async (e) => {
     e.preventDefault();
     const val = dom['quick-note-input']?.value.trim();
@@ -1144,7 +1537,18 @@ function bindEvents() {
     });
     state.notes.push(note);
     dom['quick-note-input'].value = '';
+    renderDashboard();
     showToast('Field note saved for next 30-min AI summary');
+  });
+
+  dom['field-notes-list']?.addEventListener('click', async (e) => {
+    const delBtn = e.target.closest('[data-note-delete]');
+    if (!delBtn) return;
+    const id = Number(delBtn.dataset.noteDelete);
+    await deleteRecord('notes', id);
+    state.notes = state.notes.filter((n) => n.id !== id);
+    renderDashboard();
+    showToast('Deleted field note');
   });
 
   // Timeline & Export Actions
@@ -1163,6 +1567,21 @@ function bindEvents() {
     });
     downloadJsonExport(payload);
     showToast('Downloaded JSON route & AI export');
+  });
+
+  dom['export-gpx-btn']?.addEventListener('click', () => {
+    const payload = buildDailyExportPayload({
+      dayKey: getLocalDayKey(),
+      session: state.session,
+      points: state.points,
+      places: state.places,
+      stops: state.stops,
+      summaries: state.summaries,
+      notes: state.notes,
+      pins: state.pins
+    });
+    downloadGpxExport(payload);
+    showToast('Downloaded GPX route track (.gpx)');
   });
 
   dom['export-report-btn']?.addEventListener('click', () => {
@@ -1290,6 +1709,19 @@ function bindEvents() {
     chip.addEventListener('click', () => handleAgentPrompt(chip.dataset.prompt || chip.textContent));
   });
 
+  dom['clear-chat-btn']?.addEventListener('click', async () => {
+    const db = await openDB();
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction('chatHistory', 'readwrite');
+      tx.objectStore('chatHistory').clear();
+      tx.oncomplete = () => resolve(true);
+      tx.onerror = () => reject(tx.error);
+    });
+    state.chatHistory = [];
+    renderChatFeed();
+    showToast('Cleared agent chat history');
+  });
+
   // Settings Modal
   dom['open-settings-btn']?.addEventListener('click', () => {
     state.settings = loadSettings();
@@ -1343,13 +1775,21 @@ function bindEvents() {
       nextSummaryAtMs: 0,
       totalDistanceKm: 0,
       lastSpeedKmh: 0,
-      demoStepIndex: 0
+      demoStepIndex: 0,
+      demoAnchorLat: 0,
+      demoAnchorLng: 0
     });
     state.stopDetector.reset();
+    state.followUser = true;
+    updateFollowButtonUI();
     state.currentPos = null;
-    state.currentArea = 'Tap Start to detect area & route';
+    state.accuracyCircle?.remove();
+    state.accuracyCircle = null;
+    state.currentMarker?.remove();
+    state.currentMarker = null;
+    state.currentArea = 'Detecting your current location...';
     if (dom['where-am-i-area']) dom['where-am-i-area'].textContent = state.currentArea;
-    if (dom['where-am-i-coords']) dom['where-am-i-coords'].textContent = '--.-----, --.-----';
+    if (dom['where-am-i-coords']) dom['where-am-i-coords'].textContent = 'Waiting for coordinates...';
     if (dom['stat-elapsed']) dom['stat-elapsed'].textContent = '00:00:00';
     renderDashboard();
     renderTimeline();
@@ -1359,6 +1799,7 @@ function bindEvents() {
     dom['clear-data-btn'].textContent = "Reset Today's Data";
     dom['settings-dialog']?.close();
     showToast('All local IndexedDB logs cleared');
+    locateCurrentUser({ quiet: true });
   });
 
   // Visibility & Online / Offline Listeners
@@ -1418,6 +1859,15 @@ async function bootstrap() {
       if (dom['where-am-i-coords']) {
         dom['where-am-i-coords'].textContent = `${last.lat.toFixed(5)}, ${last.lng.toFixed(5)} · ±${Math.round(last.accuracy || 10)}m`;
       }
+      // Seed StopDetector cleanly from recent trailing points so >5m dwell carries over reloads
+      for (const pt of points.slice(-6)) {
+        state.stopDetector.ingestPoint({
+          lat: pt.lat,
+          lng: pt.lng,
+          timestamp: pt.timestamp,
+          placeName: state.currentArea
+        });
+      }
     }
   } catch (err) {
     showToast(`Storage warning: ${err?.message || 'IndexedDB unavailable'}`);
@@ -1430,12 +1880,18 @@ async function bootstrap() {
   renderChatFeed();
   syncMapOverlays();
   updateTrackingButtonUI();
+  updateFollowButtonUI();
   initClockWorker();
 
   if (state.session.isTracking) {
     acquireWakeLock();
     if (state.session.gpsWatchEnabled) startGeolocationWatch();
     onClockTick(Date.now());
+  }
+
+  // Always auto-locate user's real position on startup if no route points recorded today
+  if (!state.points.length) {
+    void locateCurrentUser({ quiet: true });
   }
 
   if ('serviceWorker' in navigator) {

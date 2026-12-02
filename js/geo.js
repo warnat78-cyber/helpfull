@@ -1,6 +1,7 @@
 /**
  * Geo utilities, throttled OpenStreetMap Nominatim geocoding,
- * automatic stop detection (<= 50m for > 5 mins), and indoor demo route steps.
+ * IP-based city fallback (for desktops without GPS), automatic stop detection
+ * (<= 50m for > 5 mins), and relative demo route steps near user location.
  */
 
 const EARTH_RADIUS_M = 6371000;
@@ -89,7 +90,57 @@ export async function reverseGeocodeNominatim(lat, lng, fetchFn = fetch) {
   }
 }
 
-export async function searchPlaceNominatim(query, fetchFn = fetch) {
+export function shouldAcceptSegment({
+  prevPoint = null,
+  lat,
+  lng,
+  accuracy = 15,
+  timestamp = Date.now(),
+  isSimulated = false
+}) {
+  if (!Number.isFinite(lat) || !Number.isFinite(lng)) {
+    return { acceptPoint: false, addDistanceMeters: 0 };
+  }
+  if (!prevPoint) {
+    return { acceptPoint: true, addDistanceMeters: 0 };
+  }
+
+  const distM = haversineMeters(prevPoint.lat, prevPoint.lng, lat, lng);
+  if (isSimulated) {
+    return { acceptPoint: true, addDistanceMeters: distM };
+  }
+
+  // Reject coarse accuracy spikes (>150m) if previous fix was already much sharper
+  if (accuracy > 150 && (prevPoint.accuracy || 50) <= 60) {
+    return { acceptPoint: false, addDistanceMeters: 0 };
+  }
+
+  // Filter out stationary indoor GPS jitter (< max(5m, 30% of accuracy capped at 18m))
+  const jitterFloorM = Math.max(5, Math.min(18, (accuracy || 12) * 0.3));
+  const dtSec = Math.max(0.5, (timestamp - (prevPoint.timestamp || timestamp)) / 1000);
+  const impliedSpeedMs = distM / dtSec;
+
+  // Reject impossible teleport glitch (> 90 m/s = 324 km/h) on live GPS
+  if (impliedSpeedMs > 90) {
+    return { acceptPoint: false, addDistanceMeters: 0 };
+  }
+
+  return {
+    acceptPoint: true,
+    addDistanceMeters: distM >= jitterFloorM ? distM : 0
+  };
+}
+
+export async function searchPlaceNominatim(query, fetchOrOpts = fetch, maybeFetch = fetch) {
+  let fetchFn = typeof fetchOrOpts === 'function' ? fetchOrOpts : maybeFetch;
+  let nearLat = null;
+  let nearLng = null;
+  if (fetchOrOpts && typeof fetchOrOpts === 'object') {
+    nearLat = Number.isFinite(fetchOrOpts.nearLat) ? fetchOrOpts.nearLat : null;
+    nearLng = Number.isFinite(fetchOrOpts.nearLng) ? fetchOrOpts.nearLng : null;
+    if (typeof fetchOrOpts.fetchFn === 'function') fetchFn = fetchOrOpts.fetchFn;
+  }
+
   const trimmed = String(query || '').trim();
   if (!trimmed) return null;
 
@@ -100,7 +151,16 @@ export async function searchPlaceNominatim(query, fetchFn = fetch) {
   }
   lastNominatimCallMs = Date.now();
 
-  const url = `https://nominatim.openstreetmap.org/search?format=jsonv2&limit=1&addressdetails=1&q=${encodeURIComponent(trimmed)}`;
+  let biasParam = '';
+  if (nearLat !== null && nearLng !== null) {
+    // Prefer places near user's current city (~0.35 deg viewbox, non-exclusive)
+    const box = [nearLng - 0.35, nearLat + 0.35, nearLng + 0.35, nearLat - 0.35]
+      .map((n) => n.toFixed(4))
+      .join(',');
+    biasParam = `&viewbox=${encodeURIComponent(box)}&bounded=0`;
+  }
+
+  const url = `https://nominatim.openstreetmap.org/search?format=jsonv2&limit=1&addressdetails=1${biasParam}&q=${encodeURIComponent(trimmed)}`;
   try {
     const res = await fetchFn(url, {
       headers: { Accept: 'application/json' }
@@ -122,6 +182,59 @@ export async function searchPlaceNominatim(query, fetchFn = fetch) {
   } catch {
     return null;
   }
+}
+
+/**
+ * Fallback city/region locator for laptops where OS/browser Location permission
+ * is disabled or timed out indoors. Never overrides high-accuracy GPS.
+ */
+export async function fetchApproximateIpLocation(fetchFn = fetch) {
+  const tryFetchJson = async (url) => {
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timeoutId = controller ? setTimeout(() => controller.abort(), 4500) : null;
+    try {
+      const res = await fetchFn(url, {
+        headers: { Accept: 'application/json' },
+        signal: controller?.signal
+      });
+      if (!res.ok) return null;
+      return await res.json();
+    } catch {
+      return null;
+    } finally {
+      if (timeoutId) clearTimeout(timeoutId);
+    }
+  };
+
+  const d1 = await tryFetchJson('https://ipwho.is/');
+  if (d1 && d1.success !== false && Number.isFinite(Number(d1.latitude)) && Number.isFinite(Number(d1.longitude))) {
+    const parts = [d1.city, d1.region, d1.country].filter(Boolean);
+    const area = parts.slice(0, 2).join(', ') || 'Approximate City';
+    return {
+      lat: Number(d1.latitude),
+      lng: Number(d1.longitude),
+      accuracy: 4500,
+      shortArea: `${area} (Approx IP)`,
+      placeName: parts.join(', '),
+      isApproximate: true
+    };
+  }
+
+  const d2 = await tryFetchJson('https://get.geojs.io/v1/ip/geo.json');
+  if (d2 && Number.isFinite(Number(d2.latitude)) && Number.isFinite(Number(d2.longitude))) {
+    const parts = [d2.city, d2.region, d2.country].filter(Boolean);
+    const area = parts.slice(0, 2).join(', ') || 'Approximate City';
+    return {
+      lat: Number(d2.latitude),
+      lng: Number(d2.longitude),
+      accuracy: 5000,
+      shortArea: `${area} (Approx IP)`,
+      placeName: parts.join(', '),
+      isApproximate: true
+    };
+  }
+
+  return null;
 }
 
 /**
@@ -203,17 +316,27 @@ export class StopDetector {
   }
 }
 
-// Realistic New Delhi route loop for indoor/browser simulator testing
-const DEMO_WAYPOINTS = [
-  { lat: 28.6129, lng: 77.2295, label: 'India Gate Circle, New Delhi', speedKmh: 6.4 },
-  { lat: 28.6147, lng: 77.2226, label: 'Kartavya Path East, New Delhi', speedKmh: 9.2 },
-  { lat: 28.6164, lng: 77.2155, label: 'Rafi Marg Crossing, New Delhi', speedKmh: 11.8 },
-  { lat: 28.6165, lng: 77.2156, label: 'Central Vista Lawn Stop, New Delhi', speedKmh: 0.4, simDwellMs: 360000 },
-  { lat: 28.6229, lng: 77.2141, label: 'Janpath Market Lane, New Delhi', speedKmh: 10.5 },
-  { lat: 28.6315, lng: 77.2167, label: 'Connaught Place Outer Circle, New Delhi', speedKmh: 13.4 }
+// Relative offsets (~250m-500m per leg) anchored around whatever city/lat/lng the user is currently in
+const DEMO_RELATIVE_STEPS = [
+  { dLat: 0.0000, dLng: 0.0000, label: 'Start Point (Near You)', speedKmh: 5.8 },
+  { dLat: 0.0022, dLng: 0.0028, label: 'East Block Walk (Demo)', speedKmh: 7.4 },
+  { dLat: 0.0044, dLng: 0.0008, label: 'North Turn Junction (Demo)', speedKmh: 9.6 },
+  { dLat: 0.0045, dLng: 0.0009, label: 'Rest Stop Zone (Demo >5m)', speedKmh: 0.3, simDwellMs: 360000 },
+  { dLat: 0.0018, dLng: -0.0024, label: 'West Return Lane (Demo)', speedKmh: 10.2 },
+  { dLat: 0.0001, dLng: -0.0002, label: 'Finish Near Origin (Demo)', speedKmh: 6.1 }
 ];
 
-export function getDemoWaypoint(stepIndex) {
-  const idx = Math.abs(stepIndex) % DEMO_WAYPOINTS.length;
-  return { ...DEMO_WAYPOINTS[idx], stepIndex: idx };
+export function getDemoWaypoint(stepIndex, anchorLat = 28.6139, anchorLng = 77.2090) {
+  const baseLat = Number.isFinite(anchorLat) ? anchorLat : 28.6139;
+  const baseLng = Number.isFinite(anchorLng) ? anchorLng : 77.2090;
+  const idx = Math.abs(stepIndex) % DEMO_RELATIVE_STEPS.length;
+  const step = DEMO_RELATIVE_STEPS[idx];
+  return {
+    lat: Number((baseLat + step.dLat).toFixed(6)),
+    lng: Number((baseLng + step.dLng).toFixed(6)),
+    label: step.label,
+    speedKmh: step.speedKmh,
+    simDwellMs: step.simDwellMs || 0,
+    stepIndex: idx
+  };
 }

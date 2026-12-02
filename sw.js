@@ -4,8 +4,8 @@
  * caches map tiles/CDN libs opportunistically, and skips dynamic AI/geocode APIs.
  */
 
-const SHELL_CACHE = 'heroox-nsr-geoai-shell-v1';
-const RUNTIME_CACHE = 'heroox-nsr-geoai-runtime-v1';
+const SHELL_CACHE = 'heroox-nsr-geoai-shell-v3';
+const RUNTIME_CACHE = 'heroox-nsr-geoai-runtime-v3';
 
 const APP_SHELL_ASSETS = [
   './',

@@ -191,7 +191,9 @@ export function loadSessionState() {
     nextSummaryAtMs: 0,
     totalDistanceKm: 0,
     lastSpeedKmh: 0,
-    demoStepIndex: 0
+    demoStepIndex: 0,
+    demoAnchorLat: 0,
+    demoAnchorLng: 0
   };
   try {
     const raw = localStorage.getItem(SESSION_KEY);
